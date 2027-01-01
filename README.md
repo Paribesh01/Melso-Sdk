@@ -65,7 +65,7 @@ Run it again with `npm run chaos` (about 30 seconds). The test fails if this lib
 | Other 5xx, timeout, lost connection | Retry | Look first, then retry | Look first, then retry |
 | Any other 4xx | Throw | Throw | Throw |
 
-"Look" means: read what Melso has. An invoice is found by `external_id` and must have the same customer, date and lines. A customer is found by exact tax ID. Without a tax ID we cannot check, so you get `MelsoUnknownOutcomeError` right away.
+"Look" means: read what Melso has. An invoice is found by `external_id` and must have the same customer, issue date, due date, lines, IRPF rate, discount and notes. A field you leave out must have its default in Melso: no due date, no IRPF, no discount, no notes. Numbers are compared by value, so "1" equals "1.00". `product_kind` on a line is only compared when you send it, because the docs give no default for it. A customer is found by exact tax ID. Without a tax ID we cannot check, so you get `MelsoUnknownOutcomeError` right away.
 
 A void invoice, a different invoice, or a draft that someone changed always throws, so a person can check it.
 
@@ -77,7 +77,8 @@ There are up to 4 retries by default (`maxRetries`), starting at 500 ms and doub
 - The fake server's "saved, then answered 500" case is my simulation. The docs don't say how often, or if, that happens to invoices. They do list `recurrence_saved_unread`, a 500 where the change was saved. It is only for recurring invoices, but it shows that this can happen.
 - The docs don't say what Melso answers when you issue an invoice that is already issued. The tests cover both a 200 and a 409.
 - The docs don't say whether a voided invoice keeps its `external_id`. If it does not, calling `createAndIssue` again after a void would create a new invoice.
-- Only customer, date and lines are compared. Different notes, IRPF or whole-invoice discount are not noticed.
+- `activity_id` and `invoice_series` are not compared, so a difference there is not noticed.
+- The docs don't say that a missing due date or missing notes stay empty. If Melso filled them in, `createAndIssue` would throw `invoice_mismatch`, even though the invoice may already be issued. The error gives its ID.
 - Not included: partner keys, webhooks, expenses, banking, payroll, taxes and PDFs.
 
 ## License
