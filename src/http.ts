@@ -12,11 +12,12 @@ export interface HttpRequest {
   method: "GET" | "POST";
   /** Starts with a slash, such as /invoices */
   path: string;
+  query?: Record<string, string>;
   body?: unknown;
   idempotencyKey?: string;
 }
 
-/** Sends one request and reads one answer. It never retries. */
+/** Sends one request and reads one answer. It never retries: retry.ts does that. */
 export class HttpClient {
   // A real private field (#), so console.log(melso) cannot print the API key.
   readonly #options: HttpOptions;
@@ -40,10 +41,12 @@ export class HttpClient {
     }
     const body = request.body === undefined ? undefined : JSON.stringify(request.body);
 
+    const query = request.query ? `?${new URLSearchParams(request.query)}` : "";
+
     let response: Response;
     let text: string;
     try {
-      response = await fetch(companyUrl + request.path, {
+      response = await fetch(companyUrl + request.path + query, {
         method: request.method,
         headers,
         body,
@@ -58,10 +61,10 @@ export class HttpClient {
         : noAnswer(request, "connection_error", "the connection failed");
     }
 
-    const requestId = response.headers.get("X-Request-Id") ?? undefined;
     const json = parseJson(text);
-    if (!response.ok) throw errorFromResponse(response.status, json, requestId);
+    if (!response.ok) throw errorFromResponse(response.status, json, response.headers);
     if (json === undefined) {
+      const requestId = response.headers.get("X-Request-Id") ?? undefined;
       throw noAnswer(request, "invalid_response", "the answer was not valid JSON", requestId);
     }
     return json as T;

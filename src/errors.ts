@@ -8,6 +8,8 @@ export interface MelsoErrorInfo {
   /** The request field at fault, when the API names one. */
   param?: string;
   details?: Record<string, unknown>;
+  /** Seconds to wait, from the Retry-After header. */
+  retryAfter?: number;
 }
 
 /** The parent of every error this library throws for a request. */
@@ -17,6 +19,7 @@ export class MelsoError extends Error {
   readonly requestId: string | undefined;
   readonly param: string | undefined;
   readonly details: Record<string, unknown>;
+  readonly retryAfter: number | undefined;
 
   constructor(info: MelsoErrorInfo) {
     super(info.message);
@@ -26,6 +29,7 @@ export class MelsoError extends Error {
     this.requestId = info.requestId;
     this.param = info.param;
     this.details = info.details ?? {};
+    this.retryAfter = info.retryAfter;
   }
 }
 
@@ -59,16 +63,24 @@ export class MelsoRateLimitError extends MelsoError {}
 export class MelsoServerError extends MelsoError {}
 
 /** We sent a write and cannot tell whether it worked. It is not a failure. */
-export class MelsoUnknownOutcomeError extends MelsoError {}
+export class MelsoUnknownOutcomeError extends MelsoError {
+  /** Your own reference of the invoice, when there is one. Search for it in Melso. */
+  get external_id(): string | undefined {
+    return asString(this.details.external_id);
+  }
+}
 
 /** Turns an HTTP error answer into the right class. `body` is undefined if it was not JSON. */
 export function errorFromResponse(
   status: number,
   body: unknown,
-  headerRequestId: string | undefined,
+  headers: Headers,
 ): MelsoError {
   const info = parseErrorBody(status, body);
-  info.requestId ??= headerRequestId;
+  info.requestId ??= headers.get("X-Request-Id") ?? undefined;
+  const retryAfter = headers.get("Retry-After");
+  // The docs give whole seconds. Anything else is ignored, and we use our own backoff.
+  if (retryAfter !== null && /^\d+$/.test(retryAfter)) info.retryAfter = Number(retryAfter);
 
   if (status === 401 || status === 403) return new MelsoAuthError(info);
   if (status === 402) return new MelsoPaymentRequiredError(info);
