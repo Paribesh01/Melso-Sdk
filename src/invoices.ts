@@ -1,7 +1,7 @@
-import { MelsoConflictError, MelsoVersionConflictError } from "./errors.js";
+import { MelsoConflictError, MelsoError, MelsoVersionConflictError } from "./errors.js";
 import type { HttpClient } from "./http.js";
 import { paginate, toQuery } from "./pagination.js";
-import type { Retrier } from "./retry.js";
+import { nextStep, unknownOutcome, type Retrier } from "./retry.js";
 import type {
   Invoice,
   InvoiceCreateInput,
@@ -84,7 +84,7 @@ export class Invoices {
       options.idempotencyKey === undefined ? {} : { idempotencyKey: `${options.idempotencyKey}:${step}` };
 
     // An earlier run may have created it already.
-    const existing = decideCreated(await this.#find(input.external_id), input);
+    const existing = decideCreated(await this.#findEarlier(input.external_id), input);
     const invoice = existing ?? (await this.create(input, keyFor("create")));
     if (invoice.status !== "draft") return invoice;
 
@@ -109,6 +109,16 @@ export class Invoices {
       external_id,
       invoice_id: id,
     });
+  }
+
+  /** If we cannot even search, an earlier run may still have created it. So we say "unknown". */
+  async #findEarlier(external_id: string): Promise<Found> {
+    try {
+      return await this.#find(external_id);
+    } catch (error) {
+      const refused = !(error instanceof MelsoError) || nextStep("read", error) === "throw";
+      throw refused ? error : unknownOutcome({ operation: "create", external_id }, error);
+    }
   }
 
   async #find(external_id: string): Promise<Found> {

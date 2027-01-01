@@ -418,6 +418,21 @@ describe("createAndIssue", () => {
     expect(withExternalId("order-1001")).toHaveLength(1);
   });
 
+  test("called again, but the search for the earlier invoice keeps failing: unknown, not 'it failed'", async () => {
+    const { fake, melso, client, customer } = await setup();
+    await melso.invoices.createAndIssue(order(customer.id));
+    fake.breakNext(FIND, "500-before", "500-before");
+    const error = await errorOf(client({ maxRetries: 1 }).invoices.createAndIssue(order(customer.id)));
+    expect(error).toBeInstanceOf(MelsoUnknownOutcomeError);
+    expect(error.external_id).toBe("order-1001");
+  });
+
+  test("the search is refused, for example with a wrong key: throws that error", async () => {
+    const { client, customer } = await setup();
+    const error = await errorOf(client({ apiKey: "mk_live_wrong" }).invoices.createAndIssue(order(customer.id)));
+    expect(error).toMatchObject({ name: "MelsoAuthError", status: 401 });
+  });
+
   test("the caller crashed after issuing: calling again returns the same invoice", async () => {
     const { melso, client, customer } = await setup();
     const first = await melso.invoices.createAndIssue(order(customer.id));

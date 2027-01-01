@@ -131,7 +131,10 @@ function waitMs(error: MelsoError, retries: number): number {
   return backoff + Math.random() * (backoff / 2); // random, so many clients do not retry together
 }
 
-function unknownOutcome(write: Write<any, any>, error: MelsoError): MelsoUnknownOutcomeError {
+export function unknownOutcome(
+  write: Pick<Write<unknown, unknown>, "operation" | "external_id" | "invoice_id">,
+  error: MelsoError,
+): MelsoUnknownOutcomeError {
   const what = write.operation === "issue" ? `issuing invoice ${write.invoice_id}` : "creating";
   const reference = write.external_id === undefined ? "" : ` (external_id ${write.external_id})`;
   return new MelsoUnknownOutcomeError({
