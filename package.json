@@ -10,18 +10,34 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist"],
-  "engines": { "node": ">=20" },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "typecheck": "tsc",
     "test": "vitest run --no-file-parallelism",
     "chaos": "vitest run test/chaos.test.ts --disable-console-intercept",
-    "build": "tsup src/index.ts --format esm --dts --clean --target node20"
+    "build": "tsup src/index.ts --format esm --dts --clean --target node20",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^3.2.7"
-  }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "melso",
+    "invoicing",
+    "verifactu",
+    "spain",
+    "idempotency"
+  ],
+  "author": "Paribesh Nepal"
 }
