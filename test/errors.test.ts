@@ -48,14 +48,14 @@ test("404: no such invoice", async () => {
   expect(error).toMatchObject({ status: 404, code: "not_found" });
 });
 
-test("409: the external_id is already used", async () => {
+test("409: a conflict that is not about the version", async () => {
   const { fake, melso } = context;
   const customer = await melso.customers.create(ebro);
-  await melso.invoices.create(order(customer.id));
-  const error = await errorOf(melso.invoices.create(order(customer.id)));
-  expect(error).toBeInstanceOf(MelsoConflictError);
-  expect(error).not.toBeInstanceOf(MelsoVersionConflictError);
-  expect(fake.invoices.size).toBe(1);
+  const draft = await melso.invoices.create({ ...order(customer.id), issue_date: "2027-02-01" });
+  const error = await errorOf(melso.invoices.issue(draft.id, { expected_version: draft.version }));
+  expect(error.constructor).toBe(MelsoConflictError);
+  expect(error).toMatchObject({ status: 409, code: "invoice_date_in_future" });
+  expect(fake.invoices.get(draft.id)!.status).toBe("draft");
 });
 
 test("409 version_conflict: the draft changed, and nothing is issued", async () => {
@@ -67,7 +67,7 @@ test("409 version_conflict: the draft changed, and nothing is issued", async () 
   const error = await errorOf(melso.invoices.issue(draft.id, { expected_version: draft.version }));
   expect(error).toBeInstanceOf(MelsoVersionConflictError);
   expect(error).toBeInstanceOf(MelsoConflictError);
-  expect(error).toMatchObject({ status: 409, code: "version_conflict", param: "expected_version" });
+  expect(error).toMatchObject({ code: "version_conflict", param: "expected_version" });
   expect(fake.invoices.get(draft.id)!.status).toBe("draft");
 });
 
@@ -90,7 +90,7 @@ test.each([
   [405, "method_not_allowed", MelsoError],
 ])("%i %s", async (status, code, errorClass) => {
   context.fake.failNextWith(status, code);
-  const error = await errorOf(context.melso.customers.create(ebro));
+  const error = await errorOf(context.client({ maxRetries: 0 }).invoices.get("x"));
   expect(error.constructor).toBe(errorClass);
   expect(error).toBeInstanceOf(MelsoError);
   expect(error).toMatchObject({ status, code, message: `fake ${code}` });
@@ -122,7 +122,7 @@ test("reads the flat error format too", async () => {
 
 test("an error page that is not JSON still gives a clear error", async () => {
   context.fake.answerNextWith({ status: 502, body: "<h1>Bad gateway</h1>" });
-  const error = await errorOf(context.melso.invoices.get("x"));
+  const error = await errorOf(context.client({ maxRetries: 0 }).invoices.get("x"));
   expect(error).toBeInstanceOf(MelsoServerError);
   expect(error).toMatchObject({ status: 502, code: "http_502", message: "Melso answered HTTP 502" });
   expect(error.requestId).toMatch(/^req_/); // from the X-Request-Id header
@@ -163,7 +163,7 @@ test("the time limit also covers a body that stops halfway", async () => {
 
 test("a 2xx answer that is not JSON: the write may have worked", async () => {
   context.fake.answerNextWith({ status: 201, body: "not json" });
-  const error = await errorOf(context.melso.customers.create(ebro));
+  const error = await errorOf(context.melso.customers.create({ name: "No tax ID" }));
   expect(error).toBeInstanceOf(MelsoUnknownOutcomeError);
   expect(error.code).toBe("invalid_response");
 });

@@ -4,13 +4,15 @@ import { FakeMelso } from "./fake-melso.js";
 
 /** Gives each test its own fake server and a client that talks to it. */
 export function useFakeMelso() {
-  const context = {} as { fake: FakeMelso; melso: Melso; client: (options?: Partial<MelsoOptions>) => Melso };
+  const context = {} as { fake: FakeMelso; melso: Melso; client: (options?: Partial<MelsoOptions>) => Melso; waits: number[] };
   beforeEach(async () => {
     const fake = new FakeMelso();
     await fake.start();
     context.fake = fake;
+    context.waits = [];
+    const sleep = async (ms: number) => void context.waits.push(ms); // notes the wait, does not wait
     context.client = (options) =>
-      new Melso({ apiKey: fake.apiKey, companyId: fake.companyId, baseUrl: fake.baseUrl, ...options });
+      new Melso({ apiKey: fake.apiKey, companyId: fake.companyId, baseUrl: fake.baseUrl, sleep, ...options });
     context.melso = context.client();
   });
   afterEach(() => context.fake.stop());

@@ -10,6 +10,14 @@ export interface WriteOptions {
   idempotencyKey?: string;
 }
 
+/** One page of a list. Pass next_cursor as cursor to get the next page. */
+export interface Page<Row> {
+  object: "list";
+  data: Row[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
 // ---------- Customers ----------
 
 export type CustomerKind = "company" | "professional" | "individual";
