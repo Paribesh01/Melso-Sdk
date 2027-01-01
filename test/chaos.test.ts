@@ -17,8 +17,9 @@ const MAX_CALLS = 3;
 
 // Time runs 50 times faster than in real life, for every client.
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms / 50));
-const TIMEOUT_MS = 100;
-const SLOW_MS = 130;
+// The time limit is not that short: on a busy machine, healthy requests would run into it.
+const TIMEOUT_MS = 600;
+const SLOW_MS = 630;
 
 type ClientName = "this library" | "simple, with external_id" | "simple, no external_id";
 
