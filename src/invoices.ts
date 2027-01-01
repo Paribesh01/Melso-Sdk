@@ -185,11 +185,18 @@ function voidError(invoice: Invoice): MelsoConflictError {
   });
 }
 
-/** The parts that are not what we sent: customer, issue date and lines. */
+/**
+ * The parts that are not what we sent. What the input leaves out must have its default
+ * in Melso too, or we could issue an old draft with, for example, the wrong IRPF.
+ */
 function differences(invoice: Invoice, input: InvoiceCreateInput): string[] {
   const different: string[] = [];
   if (plainId(invoice.customer_id) !== plainId(input.customer_id)) different.push("customer_id");
   if (invoice.issue_date !== input.issue_date) different.push("issue_date");
+  if (invoice.due_date !== (input.due_date ?? null)) different.push("due_date");
+  if (!sameDecimal(invoice.irpf_rate, input.irpf_rate ?? "0")) different.push("irpf_rate");
+  if (!sameDecimal(invoice.discount_percent ?? "0", input.discount_percent ?? "0")) different.push("discount_percent");
+  if (invoice.notes !== (input.notes ?? "")) different.push("notes");
   const sameLines =
     invoice.lines.length === input.lines.length &&
     input.lines.every((line, i) => sameLine(line, invoice.lines[i]!));
@@ -203,7 +210,9 @@ function sameLine(a: InvoiceLineInput, b: Invoice["lines"][number]): boolean {
     sameDecimal(a.quantity, b.quantity) &&
     sameDecimal(a.unit_price, b.unit_price) &&
     sameDecimal(a.vat_rate, b.vat_rate) &&
-    sameDecimal(a.discount_percent ?? "0", b.discount_percent ?? "0")
+    sameDecimal(a.discount_percent ?? "0", b.discount_percent ?? "0") &&
+    // The docs give no default for product_kind, so we only check it when we sent it.
+    (a.product_kind === undefined || a.product_kind === b.product_kind)
   );
 }
 

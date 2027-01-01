@@ -406,9 +406,7 @@ export class FakeMelso {
 
   #createDraft(input: Json): Answer {
     rejectUnknownFields(input, INVOICE_FIELDS);
-    for (const field of ["type", "irpf_rate", "discount_percent"]) {
-      if (input[field] !== undefined) throw undocumented(`${field} is not built in this fake`);
-    }
+    if (input.type !== undefined) throw undocumented("type is not built in this fake");
     for (const field of ["customer_id", "issue_date", "lines"]) {
       if (!input[field]) throw invalid(field, `${field} is required`);
     }
@@ -433,10 +431,12 @@ export class FakeMelso {
     const now = new Date(this.now()).toISOString().replace(/\.\d+Z$/, "Z");
     const lines = (input.lines as InvoiceLineInput[]).map((line) => ({
       ...line,
-      amount: fromCents(lineCents(line)),
+      amount: fromCents(lineCents(line, input.discount_percent)),
     }));
-    const subtotal = sum(input.lines.map(lineCents));
-    const vat = sum(input.lines.map((line: InvoiceLineInput) => divideRounded(lineCents(line) * BigInt(line.vat_rate), 100n)));
+    const bases = (input.lines as InvoiceLineInput[]).map((line) => lineCents(line, input.discount_percent));
+    const subtotal = sum(bases);
+    const vat = sum(bases.map((base, i) => divideRounded(base * BigInt(input.lines[i].vat_rate), 100n)));
+    const irpf = divideRounded(subtotal * BigInt(input.irpf_rate ?? "0"), 100n);
     const invoice: Invoice = {
       id: randomUUID(),
       version: "",
@@ -452,9 +452,10 @@ export class FakeMelso {
       lines,
       subtotal: fromCents(subtotal),
       vat_amount: fromCents(vat),
-      irpf_rate: "0",
-      irpf_amount: "0.00",
-      total: fromCents(subtotal + vat),
+      irpf_rate: input.irpf_rate ?? "0",
+      irpf_amount: fromCents(irpf),
+      discount_percent: input.discount_percent,
+      total: fromCents(subtotal + vat - irpf),
       currency: "EUR",
       notes: input.notes ?? "",
       external_id: externalId,
@@ -587,9 +588,9 @@ function canonicalJson(value: unknown): string {
 
 /** 64 hex characters, like Melso's. Changes when the content changes. */
 function versionOf(invoice: Invoice): string {
-  const { customer_id, issue_date, due_date, lines, notes } = invoice;
+  const { customer_id, issue_date, due_date, lines, notes, irpf_rate, discount_percent } = invoice;
   return createHash("sha256")
-    .update(canonicalJson({ customer_id, issue_date, due_date, lines, notes }))
+    .update(canonicalJson({ customer_id, issue_date, due_date, lines, notes, irpf_rate, discount_percent }))
     .digest("hex");
 }
 
@@ -600,9 +601,12 @@ function toMillionths(decimal: string): bigint {
   const [whole = "0", fraction = ""] = decimal.split(".");
   return BigInt(whole + fraction.padEnd(6, "0"));
 }
-function lineCents(line: InvoiceLineInput): bigint {
+/** The line's base, after its own discount and then the invoice's. */
+function lineCents(line: InvoiceLineInput, invoiceDiscount = "0"): bigint {
+  const all = toMillionths("100");
+  const left = (all - toMillionths(line.discount_percent ?? "0")) * (all - toMillionths(invoiceDiscount));
   // millionths x millionths = 10^12 per euro, so 10^10 per cent.
-  return divideRounded(toMillionths(line.quantity) * toMillionths(line.unit_price), 10n ** 10n);
+  return divideRounded(toMillionths(line.quantity) * toMillionths(line.unit_price) * left, 10n ** 10n * all * all);
 }
 function divideRounded(value: bigint, by: bigint): bigint {
   return (value + by / 2n) / by;

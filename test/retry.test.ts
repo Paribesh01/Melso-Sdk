@@ -9,6 +9,7 @@ import {
   MelsoUnknownOutcomeError,
   MelsoValidationError,
   MelsoVersionConflictError,
+  type InvoiceCreateInput,
 } from "../src/index.js";
 import type { Failure } from "./fake-melso.js";
 import { ebro, errorOf, order, useFakeMelso } from "./helpers.js";
@@ -205,6 +206,50 @@ describe("the external_id already exists", () => {
     expect(error).toBeInstanceOf(MelsoConflictError);
     expect(error).toMatchObject({ code: "invoice_mismatch", details: { different: [field] } });
     expect(withExternalId("order-1001")).toHaveLength(1);
+  });
+
+  // The old draft has something the new call does not ask for. Both ways round: a field
+  // the new call leaves out must have its default.
+  const line = { description: "Website design", quantity: "1", unit_price: "1200.00", vat_rate: "21" } as const;
+  test.each<[string, Partial<InvoiceCreateInput>, Partial<InvoiceCreateInput>]>([
+    ["irpf_rate", { irpf_rate: "15" }, {}],
+    ["irpf_rate", {}, { irpf_rate: "15" }],
+    ["discount_percent", { discount_percent: "10" }, {}],
+    ["discount_percent", {}, { discount_percent: "10" }],
+    ["due_date", { due_date: "2027-02-04" }, {}],
+    ["due_date", {}, { due_date: "2027-02-04" }],
+    ["notes", { notes: "Old note" }, {}],
+    ["notes", {}, { notes: "New note" }],
+    ["lines", { lines: [{ ...line, product_kind: "goods" }] }, { lines: [{ ...line, product_kind: "services" }] }],
+    ["lines", {}, { lines: [{ ...line, product_kind: "services" }] }],
+    ["lines", { lines: [{ ...line, discount_percent: "10" }] }, {}],
+  ])("old draft with another %s (had %j, now %j): throws and does not issue it", async (field, had, now) => {
+    const { fake, melso, customer } = await setup();
+    const old = await melso.invoices.create({ ...order(customer.id), ...had });
+    fake.received.length = 0;
+
+    const error = await errorOf(melso.invoices.createAndIssue({ ...order(customer.id), ...now }));
+    expect(error).toMatchObject({ code: "invoice_mismatch", details: { different: [field] } });
+    expect(routes()).toEqual([FIND, GET]); // nothing was written
+    expect(fake.invoices.get(old.id)!.status).toBe("draft");
+  });
+
+  test("the same values written another way: issues the old draft", async () => {
+    const { melso, customer } = await setup();
+    const rest = { irpf_rate: "15", due_date: "2027-02-04", notes: "Same note" } as const;
+    const lines = [{ ...line, product_kind: "services" as const }];
+    const old = await melso.invoices.create({ ...order(customer.id), ...rest, lines, discount_percent: "10" });
+    // 1200 less 10% is 1080. Plus 226.80 VAT, less 162.00 IRPF.
+    expect(old).toMatchObject({ subtotal: "1080.00", irpf_amount: "162.00", total: "1144.80" });
+    const again = { ...order(customer.id), ...rest, discount_percent: "10.00" }; // product_kind left out
+    expect(await melso.invoices.createAndIssue(again)).toMatchObject({ id: old.id, status: "issued" });
+  });
+
+  test("defaults written out or left out are the same", async () => {
+    const { melso, customer } = await setup();
+    const old = await melso.invoices.create(order(customer.id));
+    const again = { ...order(customer.id), irpf_rate: "0", discount_percent: "0.00", notes: "" } as const;
+    expect(await melso.invoices.createAndIssue(again)).toMatchObject({ id: old.id, status: "issued" });
   });
 
   test("another customer: throws and names it", async () => {

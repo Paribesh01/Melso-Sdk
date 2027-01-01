@@ -132,6 +132,8 @@ export interface Invoice {
   vat_amount: Decimal;
   irpf_rate: Decimal;
   irpf_amount: Decimal;
+  /** On the whole invoice. The docs do not promise it is always there. */
+  discount_percent?: Decimal;
   total: Decimal;
   currency: "EUR";
   notes: string;
