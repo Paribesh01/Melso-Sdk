@@ -1,6 +1,7 @@
 import type { HttpClient } from "./http.js";
+import { paginate, toQuery } from "./pagination.js";
 import type { Retrier } from "./retry.js";
-import type { Customer, CustomerCreateInput, Page, WriteOptions } from "./types.js";
+import type { Customer, CustomerCreateInput, CustomerListFilters, Page, WriteOptions } from "./types.js";
 
 export class Customers {
   readonly #http: HttpClient;
@@ -33,19 +34,25 @@ export class Customers {
     });
   }
 
+  /** Every customer that matches, by name. Use it with `for await`. */
+  list(filters: CustomerListFilters = {}): AsyncGenerator<Customer, void, undefined> {
+    const sameFilters = { ...filters }; // a copy, so nobody can change them between pages
+    return paginate((cursor) =>
+      this.#retrier.read(() =>
+        this.#http.request<Page<Customer>>({
+          method: "GET",
+          path: "/customers",
+          query: toQuery(sameFilters, cursor),
+        }),
+      ),
+    );
+  }
+
   /** `q` also matches names, emails and parts of a tax ID, so we compare the tax ID ourselves. */
   async #findByTaxId(taxId: string): Promise<Customer | undefined> {
-    let cursor: string | null = null;
-    do {
-      const query: Record<string, string> = { q: taxId, limit: "200" };
-      if (cursor !== null) query.cursor = cursor;
-      const page: Page<Customer> = await this.#retrier.read(() =>
-        this.#http.request<Page<Customer>>({ method: "GET", path: "/customers", query }),
-      );
-      const found = page.data.find((customer) => normalizeTaxId(customer.tax_id) === taxId);
-      if (found) return found;
-      cursor = page.has_more ? page.next_cursor : null;
-    } while (cursor !== null);
+    for await (const customer of this.list({ q: taxId, limit: 200 })) {
+      if (normalizeTaxId(customer.tax_id) === taxId) return customer;
+    }
     return undefined;
   }
 }

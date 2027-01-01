@@ -4,7 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Customer, Invoice, InvoiceLineInput } from "../src/index.js";
+import type { Customer, Invoice, InvoiceLineInput, InvoiceSummary } from "../src/index.js";
 
 type Json = Record<string, any>;
 
@@ -93,7 +93,8 @@ export class FakeMelso {
    * issue is "safe to retry directly". Default: 200 with the invoice. Set a code for a 409.
    */
   issueAgainCode: string | undefined;
-  pageSize = 50;
+  /** The most rows in one page. Melso allows 200. Tests make it smaller. */
+  pageSize = 200;
 
   async start(): Promise<void> {
     this.#server = createServer(async (req, res) => {
@@ -278,32 +279,32 @@ export class FakeMelso {
   }
 
   #listInvoices(query: URLSearchParams): Answer {
-    rejectUnknownFields(Object.fromEntries(query), ["external_id", "limit", "cursor"]);
-    const externalId = query.get("external_id");
+    rejectUnknownFields(Object.fromEntries(query), ["external_id", "customer_id", "status", "limit", "cursor"]);
+    const filter = (name: string, value: string | null | undefined) => (query.get(name) ?? value) === value;
     const rows = [...this.invoices.values()]
-      .filter((invoice) => externalId === null || invoice.external_id === externalId)
-      .map((invoice) => ({
-        id: invoice.id,
-        date: invoice.issue_date,
-        party: invoice.customer_name,
-        tax_id: invoice.customer_tax_id,
-        document_number: invoice.number === null ? "" : `${invoice.series}/${invoice.number}`,
-        total: invoice.total,
-        due_date: invoice.due_date,
-        status: invoice.status,
-      }));
+      .reverse() // the newest first
+      .filter((invoice) => filter("external_id", invoice.external_id) && filter("customer_id", invoice.customer_id))
+      .map(summaryOf)
+      .filter((row) => matchesPaymentStatus(row, query.get("status")));
     return this.#page(rows, query);
   }
 
+  /** A cursor only works with the filters it was made for, like Melso's `invalid_cursor`. */
   #page(rows: unknown[], query: URLSearchParams): Answer {
-    const limit = Math.min(Number(query.get("limit") ?? 50), this.pageSize);
-    const start = Number(query.get("cursor") ?? 0);
-    const end = start + limit;
-    const hasMore = end < rows.length;
-    return {
-      status: 200,
-      body: { object: "list", data: rows.slice(start, end), has_more: hasMore, next_cursor: hasMore ? String(end) : null },
-    };
+    const filters = Object.fromEntries([...query].filter(([name]) => name !== "cursor" && name !== "limit"));
+    let start = 0;
+    const cursor = query.get("cursor");
+    if (cursor !== null) {
+      const from = JSON.parse(Buffer.from(cursor, "base64url").toString());
+      if (canonicalJson(from.filters) !== canonicalJson(filters)) {
+        throw new ApiError(400, "invalid_cursor", "The cursor does not match the current query", { param: "cursor" });
+      }
+      start = from.end;
+    }
+    const end = start + Math.min(Number(query.get("limit") ?? 50), this.pageSize);
+    const has_more = end < rows.length;
+    const next_cursor = has_more ? Buffer.from(JSON.stringify({ end, filters })).toString("base64url") : null;
+    return { status: 200, body: { object: "list", data: rows.slice(start, end), has_more, next_cursor } };
   }
 
   #saveCustomer(input: Json): Answer {
@@ -479,6 +480,31 @@ const NO_ANSWER: Answer = { status: 0, body: "" };
 
 function routeName(path: string): string {
   return path.replace(/^\/v1\/companies\/[^/]+/, "").replace(/^\/invoices\/[^/]+/, "/invoices/:id");
+}
+
+function summaryOf(invoice: Invoice): InvoiceSummary {
+  const isPaid = invoice.status === "paid";
+  const owesNothing = invoice.status === "draft" || invoice.status === "void";
+  return {
+    id: invoice.id,
+    date: invoice.issue_date,
+    party: invoice.customer_name,
+    tax_id: invoice.customer_tax_id,
+    document_number: invoice.number === null ? "" : `${invoice.series}/${invoice.number}`,
+    total: invoice.total,
+    due_date: invoice.due_date,
+    status: invoice.status,
+    payments_total: isPaid ? invoice.total : "0.00",
+    payments_pending: isPaid || owesNothing ? "0" : invoice.total,
+    payment_status: owesNothing ? "not_applicable" : isPaid ? "completed" : "pending",
+  };
+}
+
+function matchesPaymentStatus(row: InvoiceSummary, status: string | null): boolean {
+  if (status === null) return true;
+  if (status === "outstanding") return row.payment_status === "pending"; // this fake has no partial payments
+  if (status === "pending" || status === "completed") return row.payment_status === status;
+  throw undocumented(`status ${status} is not built in this fake`);
 }
 
 const seriesOf = (invoice: Invoice) => invoice.issue_date.slice(0, 4);

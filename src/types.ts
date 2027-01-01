@@ -39,6 +39,13 @@ export interface CustomerCreateInput {
   equivalence_surcharge?: boolean;
 }
 
+export interface CustomerListFilters {
+  /** Text in the name, email or city, or in the tax ID. Not an exact filter. */
+  q?: string;
+  /** Rows in each page, 1 to 200. Default: 50. You always get every row. */
+  limit?: number;
+}
+
 export interface Customer {
   id: string;
   name: string;
@@ -134,6 +141,45 @@ export interface Invoice {
   outstanding: Decimal;
   created_at: string;
   updated_at: string;
+}
+
+export interface InvoiceListFilters {
+  /** Text in the customer's name, its tax ID or the document number. */
+  q?: string;
+  document_number?: string;
+  /** Exact match on your own reference. */
+  external_id?: string;
+  customer_id?: string;
+  /** Issued on or after this date, YYYY-MM-DD. */
+  start_date?: string;
+  /** Issued on or before this date, YYYY-MM-DD. */
+  end_date?: string;
+  due_date_start?: string;
+  due_date_end?: string;
+  /** By payment. This is not the invoice's own `status`. */
+  status?: "pending" | "partial" | "completed" | "outstanding" | "overdue";
+  /** Default: "-date", newest first. */
+  sort?: "date" | "-date" | "due_date" | "-due_date" | "total" | "-total";
+  /** Rows in each page, 1 to 200. Default: 50. You always get every row. */
+  limit?: number;
+}
+
+/** One row of the invoice list. Use invoices.get for the lines and the version. */
+export interface InvoiceSummary {
+  id: string;
+  /** The issue date. */
+  date: string;
+  /** The customer's name on the invoice. */
+  party: string;
+  tax_id: string;
+  /** Such as "2026/12". Empty for a draft. */
+  document_number: string;
+  total: Decimal;
+  due_date: string | null;
+  status: InvoiceStatus;
+  payments_total: Decimal;
+  payments_pending: Decimal;
+  payment_status: "pending" | "partial" | "completed" | "not_applicable";
 }
 
 export interface InvoiceIssueInput {

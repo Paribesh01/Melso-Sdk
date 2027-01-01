@@ -1,7 +1,17 @@
 import { MelsoConflictError, MelsoVersionConflictError } from "./errors.js";
 import type { HttpClient } from "./http.js";
+import { paginate, toQuery } from "./pagination.js";
 import type { Retrier } from "./retry.js";
-import type { Invoice, InvoiceCreateInput, InvoiceIssueInput, InvoiceLineInput, Page, WriteOptions } from "./types.js";
+import type {
+  Invoice,
+  InvoiceCreateInput,
+  InvoiceIssueInput,
+  InvoiceLineInput,
+  InvoiceListFilters,
+  InvoiceSummary,
+  Page,
+  WriteOptions,
+} from "./types.js";
 
 /** What a search by external_id gave. `invoice` is set when there is exactly one. */
 interface Found {
@@ -42,6 +52,20 @@ export class Invoices {
   async get(id: string): Promise<Invoice> {
     const path = invoicePath(id);
     return this.#retrier.read(() => this.#http.request<Invoice>({ method: "GET", path }));
+  }
+
+  /** Every invoice that matches, newest first, drafts and void ones too. Use it with `for await`. */
+  list(filters: InvoiceListFilters = {}): AsyncGenerator<InvoiceSummary, void, undefined> {
+    const sameFilters = { ...filters }; // a copy, so nobody can change them between pages
+    return paginate((cursor) =>
+      this.#retrier.read(() =>
+        this.#http.request<Page<InvoiceSummary>>({
+          method: "GET",
+          path: "/invoices",
+          query: toQuery(sameFilters, cursor),
+        }),
+      ),
+    );
   }
 
   /** Issues exactly the version you read. This is real: it reaches the Spanish tax agency. */
@@ -88,10 +112,8 @@ export class Invoices {
   }
 
   async #find(external_id: string): Promise<Found> {
-    const page = await this.#retrier.read(() =>
-      this.#http.request<Page<{ id: string }>>({ method: "GET", path: "/invoices", query: { external_id } }),
-    );
-    const ids = page.data.map((row) => row.id);
+    const ids: string[] = [];
+    for await (const row of this.list({ external_id })) ids.push(row.id);
     // The list has no lines and no version, so read the invoice in full.
     return ids.length === 1 ? { ids, invoice: await this.get(ids[0]!) } : { ids };
   }

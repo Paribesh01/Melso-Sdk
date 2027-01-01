@@ -232,7 +232,7 @@ describe("the external_id already exists", () => {
     const first = await melso.invoices.create(order(customer.id));
     fake.invoices.set("copy", { ...first, id: "copy" });
     const error = await errorOf(melso.invoices.createAndIssue(order(customer.id)));
-    expect(error).toMatchObject({ code: "several_invoices_found", details: { invoice_ids: [first.id, "copy"] } });
+    expect(error).toMatchObject({ code: "several_invoices_found", details: { invoice_ids: ["copy", first.id] } });
     expect(error.message).toContain(first.id);
   });
 });
