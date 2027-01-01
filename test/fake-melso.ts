@@ -18,15 +18,31 @@ interface Answer {
 export interface ReceivedRequest {
   method: string;
   path: string;
+  /** Method and route, such as "POST /invoices/:id/issue". */
+  route: string;
+  query: string;
   headers: IncomingMessage["headers"];
   body: any;
 }
 
 interface SavedAnswer {
   fingerprint: string;
-  answer: Answer;
+  answer: Answer | ApiError;
   savedAt: number;
 }
+
+/** Ways to break a request on purpose. */
+export type Failure =
+  | "500-before" // fails before saving anything
+  | "500-after" // saves, then answers 500: the dangerous one
+  | "503-action-failed-before" // invoice_action_failed, and nothing was saved
+  | "503-action-failed-after" // invoice_action_failed, but it was saved
+  | "drop-after" // saves, then closes the connection with no answer
+  | "slow-before" // waits before working: the client times out while it is still running
+  | "slow-after" // works, then answers too late
+  | "402" // refuses: the plan is not paid
+  | "429" // refuses, with Retry-After
+  | "502-pending"; // issue only: reserves the number, but does not finish
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -66,7 +82,18 @@ export class FakeMelso {
   #server: Server | undefined;
   #savedAnswers = new Map<string, SavedAnswer>();
   #lastNumber = new Map<string, number>();
-  #nextAnswer: Answer | ApiError | undefined;
+  #reservedNumbers = new Map<string, number>();
+  #runningKeys = new Set<string>();
+  #planned: { on: string | undefined; how: Failure | Answer | ApiError }[] = [];
+
+  /** What a "slow" request waits for. Tests can replace it to decide the exact moment. */
+  slow: () => Promise<unknown> = () => new Promise((resolve) => setTimeout(resolve, 200));
+  /**
+   * Issuing an invoice that is already issued. The docs do not give the answer, only that
+   * issue is "safe to retry directly". Default: 200 with the invoice. Set a code for a 409.
+   */
+  issueAgainCode: string | undefined;
+  pageSize = 50;
 
   async start(): Promise<void> {
     this.#server = createServer(async (req, res) => {
@@ -74,10 +101,14 @@ export class FakeMelso {
       const structured = req.headers["melso-error-format"] === "structured";
       let answer: Answer;
       try {
-        answer = this.#handle(req, await readBody(req));
+        answer = await this.#handle(req, await readBody(req));
       } catch (error) {
         const apiError = error instanceof ApiError ? error : new ApiError(500, "fake_bug", String(error));
         answer = writeError(apiError, structured, requestId);
+      }
+      if (answer === NO_ANSWER) {
+        req.socket.destroy();
+        return;
       }
       const body = typeof answer.body === "string" ? answer.body : JSON.stringify(answer.body);
       res.writeHead(answer.status, {
@@ -101,12 +132,17 @@ export class FakeMelso {
 
   /** The next request gets this error and does nothing else. */
   failNextWith(status: number, code: string, extra: ApiError["extra"] = {}): void {
-    this.#nextAnswer = new ApiError(status, code, `fake ${code}`, extra);
+    this.#planned.push({ on: undefined, how: new ApiError(status, code, `fake ${code}`, extra) });
   }
 
   /** The next request gets exactly this answer. A string body is sent as it is. */
   answerNextWith(answer: Answer): void {
-    this.#nextAnswer = answer;
+    this.#planned.push({ on: undefined, how: answer });
+  }
+
+  /** Breaks the next request to one route, such as "POST /invoices" or "GET /invoices/:id". */
+  breakNext(on: string, ...failures: Failure[]): void {
+    for (const how of failures) this.#planned.push({ on, how });
   }
 
   /** Someone else edits the draft, for example in the Melso app. Its version changes. */
@@ -116,17 +152,20 @@ export class FakeMelso {
     invoice.version = versionOf(invoice);
   }
 
-  #handle(req: IncomingMessage, rawBody: string): Answer {
+  async #handle(req: IncomingMessage, rawBody: string): Promise<Answer> {
     const url = new URL(req.url ?? "/", "http://fake");
     const method = req.method ?? "GET";
     const body = rawBody === "" ? undefined : JSON.parse(rawBody);
-    this.received.push({ method, path: url.pathname, headers: req.headers, body });
+    const route = `${method} ${routeName(url.pathname)}`;
+    this.received.push({ method, path: url.pathname, route, query: url.search, headers: req.headers, body });
 
-    if (this.#nextAnswer) {
-      const next = this.#nextAnswer;
-      this.#nextAnswer = undefined;
-      if (next instanceof ApiError) throw next;
-      return next;
+    const index = this.#planned.findIndex((plan) => plan.on === undefined || plan.on === route);
+    const how = index === -1 ? undefined : this.#planned.splice(index, 1)[0]!.how;
+    if (how instanceof ApiError) throw how;
+    if (typeof how === "object") return how;
+    if (how === "402") throw new ApiError(402, "plan_required", "The plan is not paid");
+    if (how === "429") {
+      throw new ApiError(429, "rate_limited", "Too many requests", { headers: { "Retry-After": "60" } });
     }
 
     if (req.headers.authorization !== `Bearer ${this.apiKey}`) {
@@ -135,13 +174,46 @@ export class FakeMelso {
     const prefix = `/v1/companies/${this.companyId}`;
     if (!url.pathname.startsWith(`${prefix}/`)) throw notFound("company");
 
-    const run = () => this.#route(method, url.pathname.slice(prefix.length), body);
+    const run = async () => {
+      if (how === "500-before") throw new ApiError(500, "internal_error", "An unexpected internal error occurred");
+      if (how === "503-action-failed-before") throw actionFailed();
+      if (how === "slow-before") await this.slow();
+      if (how === "502-pending") this.#reserveNumber(url.pathname);
+      const answer = this.#route(method, url.pathname.slice(prefix.length), url.searchParams, body);
+      if (how === "500-after") throw new ApiError(500, "internal_error", "An unexpected internal error occurred");
+      if (how === "503-action-failed-after") throw actionFailed();
+      return answer;
+    };
     const key = req.headers["idempotency-key"];
-    if (method !== "POST" || typeof key !== "string") return run();
-    return this.#runOnce(key, `${method} ${url.pathname} ${canonicalJson(body)}`, run);
+    const answer =
+      method === "POST" && typeof key === "string"
+        ? await this.#runOnce(key, `${method} ${url.pathname} ${canonicalJson(body)}`, run)
+        : await run();
+
+    // From here on the server finished its work, and only the answer gets lost.
+    if (how === "drop-after") return NO_ANSWER;
+    if (how === "slow-after") await this.slow();
+    return answer;
   }
 
-  #route(method: string, path: string, body: Json): Answer {
+  /** Keeps a number for this invoice, then answers 502. The next issue call uses that number. */
+  #reserveNumber(path: string): never {
+    const invoice = this.invoices.get(path.split("/").at(-2)!)!;
+    if (!this.#reservedNumbers.has(invoice.id)) {
+      this.#reservedNumbers.set(invoice.id, this.#takeNumber(seriesOf(invoice)));
+    }
+    throw new ApiError(502, "invoicing_provider_pending", "The invoice number is reserved. Retry this same invoice");
+  }
+
+  #takeNumber(series: string): number {
+    const number = (this.#lastNumber.get(series) ?? 0) + 1;
+    this.#lastNumber.set(series, number);
+    return number;
+  }
+
+  #route(method: string, path: string, query: URLSearchParams, body: Json): Answer {
+    if (method === "GET" && path === "/customers") return this.#listCustomers(query);
+    if (method === "GET" && path === "/invoices") return this.#listInvoices(query);
     if (method === "POST" && path === "/customers") return this.#saveCustomer(body);
     if (method === "POST" && path === "/invoices") return this.#createDraft(body);
 
@@ -157,9 +229,9 @@ export class FakeMelso {
 
   /**
    * Idempotency-Key: for 24 hours the same key and body get the first answer again.
-   * 402, 409, 429 and 5xx are not kept, so those requests run again.
+   * While the first request runs: 409. 402, 409, 429 and 5xx are not kept, so those run again.
    */
-  #runOnce(key: string, fingerprint: string, run: () => Answer): Answer {
+  async #runOnce(key: string, fingerprint: string, run: () => Promise<Answer>): Promise<Answer> {
     const saved = this.#savedAnswers.get(key);
     if (saved && this.now() - saved.savedAt < DAY_MS) {
       if (saved.fingerprint !== fingerprint) {
@@ -167,12 +239,71 @@ export class FakeMelso {
           param: "Idempotency-Key",
         });
       }
-      return { ...saved.answer, headers: { "Idempotent-Replayed": "true" } };
+      const headers = { "Idempotent-Replayed": "true" };
+      if (saved.answer instanceof ApiError) {
+        const { status, code, message, extra } = saved.answer;
+        throw new ApiError(status, code, message, { ...extra, headers });
+      }
+      return { ...saved.answer, headers };
     }
-    const answer = run();
-    // Copied, so later changes to the invoice do not change the first answer.
-    this.#savedAnswers.set(key, { fingerprint, answer: structuredClone(answer), savedAt: this.now() });
-    return answer;
+    if (this.#runningKeys.has(key)) {
+      throw new ApiError(409, "idempotency_key_in_use", "Another request with this Idempotency-Key is running", {
+        headers: { "Retry-After": "1" },
+      });
+    }
+
+    this.#runningKeys.add(key);
+    try {
+      const answer = await run();
+      // Copied, so later changes to the invoice do not change the first answer.
+      this.#savedAnswers.set(key, { fingerprint, answer: structuredClone(answer), savedAt: this.now() });
+      return answer;
+    } catch (error) {
+      if (error instanceof ApiError && [400, 404, 422].includes(error.status)) {
+        this.#savedAnswers.set(key, { fingerprint, answer: error, savedAt: this.now() });
+      }
+      throw error;
+    } finally {
+      this.#runningKeys.delete(key);
+    }
+  }
+
+  #listCustomers(query: URLSearchParams): Answer {
+    rejectUnknownFields(Object.fromEntries(query), ["q", "limit", "cursor"]);
+    const q = (query.get("q") ?? "").toLowerCase();
+    const rows = [...this.customers.values()]
+      .filter((c) => [c.name, c.email, c.city, c.tax_id].some((text) => text.toLowerCase().includes(q)))
+      .sort((a, b) => (a.name < b.name ? -1 : 1));
+    return this.#page(rows, query);
+  }
+
+  #listInvoices(query: URLSearchParams): Answer {
+    rejectUnknownFields(Object.fromEntries(query), ["external_id", "limit", "cursor"]);
+    const externalId = query.get("external_id");
+    const rows = [...this.invoices.values()]
+      .filter((invoice) => externalId === null || invoice.external_id === externalId)
+      .map((invoice) => ({
+        id: invoice.id,
+        date: invoice.issue_date,
+        party: invoice.customer_name,
+        tax_id: invoice.customer_tax_id,
+        document_number: invoice.number === null ? "" : `${invoice.series}/${invoice.number}`,
+        total: invoice.total,
+        due_date: invoice.due_date,
+        status: invoice.status,
+      }));
+    return this.#page(rows, query);
+  }
+
+  #page(rows: unknown[], query: URLSearchParams): Answer {
+    const limit = Math.min(Number(query.get("limit") ?? 50), this.pageSize);
+    const start = Number(query.get("cursor") ?? 0);
+    const end = start + limit;
+    const hasMore = end < rows.length;
+    return {
+      status: 200,
+      body: { object: "list", data: rows.slice(start, end), has_more: hasMore, next_cursor: hasMore ? String(end) : null },
+    };
   }
 
   #saveCustomer(input: Json): Answer {
@@ -283,7 +414,11 @@ export class FakeMelso {
 
   #issue(invoice: Invoice, input: Json): Answer {
     rejectUnknownFields(input, ["expected_version"]);
-    if (invoice.status !== "draft") throw undocumented("the docs do not say what issuing a non-draft answers");
+    if (invoice.status === "void") throw new ApiError(409, "conflict", "The invoice is void");
+    if (invoice.status !== "draft") {
+      if (this.issueAgainCode === undefined) return { status: 200, body: invoice };
+      throw new ApiError(409, this.issueAgainCode, "The invoice is already issued");
+    }
     if (input.expected_version !== invoice.version) {
       throw new ApiError(409, "version_conflict", "invoice changed: review the current draft", {
         param: "expected_version",
@@ -297,9 +432,8 @@ export class FakeMelso {
       throw new ApiError(409, "invoice_customer_address_missing", "The invoice needs the customer's full address");
     }
 
-    const series = invoice.issue_date.slice(0, 4);
-    const number = (this.#lastNumber.get(series) ?? 0) + 1;
-    this.#lastNumber.set(series, number);
+    const series = seriesOf(invoice);
+    const number = this.#reservedNumbers.get(invoice.id) ?? this.#takeNumber(series);
     Object.assign(invoice, { status: "issued", series, number, outstanding: invoice.total });
     return { status: 200, body: invoice };
   }
@@ -340,6 +474,16 @@ function writeError(error: ApiError, structured: boolean, requestId: string): An
   };
 }
 
+/** Stands for a closed connection. */
+const NO_ANSWER: Answer = { status: 0, body: "" };
+
+function routeName(path: string): string {
+  return path.replace(/^\/v1\/companies\/[^/]+/, "").replace(/^\/invoices\/[^/]+/, "/invoices/:id");
+}
+
+const seriesOf = (invoice: Invoice) => invoice.issue_date.slice(0, 4);
+const actionFailed = () =>
+  new ApiError(503, "invoice_action_failed", "Melso could not confirm the action. Read the invoice before retrying.");
 const notFound = (what: string) => new ApiError(404, "not_found", `${what} not found`);
 const undocumented = (why: string) => new ApiError(501, "fake_undocumented", why);
 const invalid = (param: string, message: string) =>
