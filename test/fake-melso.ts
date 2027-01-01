@@ -44,6 +44,16 @@ export type Failure =
   | "429" // refuses, with Retry-After
   | "502-pending"; // issue only: reserves the number, but does not finish
 
+/** What can go wrong with each kind of request in the chaos test. */
+const RANDOM_FAILURES: Record<string, Failure[]> = {
+  read: ["500-before", "drop-after", "slow-after", "429"],
+  "POST /invoices": ["500-before", "500-after", "drop-after", "slow-before", "slow-after", "429"],
+  "POST /invoices/:id/issue": [
+    "500-before", "500-after", "503-action-failed-before", "503-action-failed-after",
+    "drop-after", "slow-before", "slow-after", "429", "502-pending",
+  ],
+};
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const CUSTOMER_FIELDS = [
@@ -78,12 +88,17 @@ export class FakeMelso {
   readonly customers = new Map<string, Customer>();
   readonly invoices = new Map<string, Invoice>();
   readonly received: ReceivedRequest[] = [];
+  /** How many of them we broke on purpose. */
+  brokenRequests = 0;
 
   #server: Server | undefined;
   #savedAnswers = new Map<string, SavedAnswer>();
   #lastNumber = new Map<string, number>();
   #reservedNumbers = new Map<string, number>();
   #runningKeys = new Set<string>();
+  #random: { seed: number; rate: number } | undefined;
+  #timesSeen = new Map<string, number>();
+  #working = 0;
   #planned: { on: string | undefined; how: Failure | Answer | ApiError }[] = [];
 
   /** What a "slow" request waits for. Tests can replace it to decide the exact moment. */
@@ -93,6 +108,8 @@ export class FakeMelso {
    * issue is "safe to retry directly". Default: 200 with the invoice. Set a code for a 409.
    */
   issueAgainCode: string | undefined;
+  /** Seconds sent with a 429. The docs say 60. */
+  rateLimitRetryAfter = 60;
   /** The most rows in one page. Melso allows 200. Tests make it smaller. */
   pageSize = 200;
 
@@ -102,10 +119,13 @@ export class FakeMelso {
       const structured = req.headers["melso-error-format"] === "structured";
       let answer: Answer;
       try {
+        this.#working++;
         answer = await this.#handle(req, await readBody(req));
       } catch (error) {
         const apiError = error instanceof ApiError ? error : new ApiError(500, "fake_bug", String(error));
         answer = writeError(apiError, structured, requestId);
+      } finally {
+        this.#working--;
       }
       if (answer === NO_ANSWER) {
         req.socket.destroy();
@@ -153,6 +173,40 @@ export class FakeMelso {
     invoice.version = versionOf(invoice);
   }
 
+  /** Breaks about `rate` of all requests (0.3 is 30%), in a way that `seed` decides. */
+  breakRandomly(seed: number, rate: number): void {
+    this.#random = { seed, rate };
+  }
+
+  /** Waits until no request is being worked on, also those whose client is gone. */
+  async idle(): Promise<void> {
+    while (this.#working > 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  /**
+   * Picks a failure from the seed, the order, the route and how often we have seen them.
+   * So the choice does not depend on which of 20 parallel requests arrives first.
+   */
+  #randomFailure(route: string, url: URL, body: Json | undefined): Failure | undefined {
+    if (!this.#random) return undefined;
+    const id = url.pathname.split("/invoices/")[1]?.split("/")[0];
+    const order = body?.external_id ?? url.searchParams.get("external_id") ?? this.#orderOf(id, body);
+    const what = `${this.#random.seed}|${order}|${route}`;
+    const times = (this.#timesSeen.get(what) ?? 0) + 1;
+    this.#timesSeen.set(what, times);
+
+    const hash = createHash("sha256").update(`${what}|${times}`).digest();
+    if (hash.readUInt32BE(0) / 2 ** 32 >= this.#random.rate) return undefined;
+    const choices = RANDOM_FAILURES[route] ?? RANDOM_FAILURES.read!;
+    return choices[hash.readUInt32BE(4) % choices.length];
+  }
+
+  /** Which order a request is about, when the request itself has no external_id. */
+  #orderOf(id: string | undefined, body: Json | undefined): string {
+    const invoice = id === undefined ? undefined : this.invoices.get(id);
+    return invoice?.external_id ?? invoice?.lines[0]?.description ?? body?.lines?.[0]?.description ?? "";
+  }
+
   async #handle(req: IncomingMessage, rawBody: string): Promise<Answer> {
     const url = new URL(req.url ?? "/", "http://fake");
     const method = req.method ?? "GET";
@@ -161,12 +215,13 @@ export class FakeMelso {
     this.received.push({ method, path: url.pathname, route, query: url.search, headers: req.headers, body });
 
     const index = this.#planned.findIndex((plan) => plan.on === undefined || plan.on === route);
-    const how = index === -1 ? undefined : this.#planned.splice(index, 1)[0]!.how;
+    const how = index === -1 ? this.#randomFailure(route, url, body) : this.#planned.splice(index, 1)[0]!.how;
+    if (how !== undefined) this.brokenRequests++;
     if (how instanceof ApiError) throw how;
     if (typeof how === "object") return how;
     if (how === "402") throw new ApiError(402, "plan_required", "The plan is not paid");
     if (how === "429") {
-      throw new ApiError(429, "rate_limited", "Too many requests", { headers: { "Retry-After": "60" } });
+      throw new ApiError(429, "rate_limited", "Too many requests", { headers: { "Retry-After": String(this.rateLimitRetryAfter) } });
     }
 
     if (req.headers.authorization !== `Bearer ${this.apiKey}`) {
@@ -198,8 +253,9 @@ export class FakeMelso {
   }
 
   /** Keeps a number for this invoice, then answers 502. The next issue call uses that number. */
-  #reserveNumber(path: string): never {
+  #reserveNumber(path: string): void {
     const invoice = this.invoices.get(path.split("/").at(-2)!)!;
+    if (invoice.status !== "draft") return; // it already has its number
     if (!this.#reservedNumbers.has(invoice.id)) {
       this.#reservedNumbers.set(invoice.id, this.#takeNumber(seriesOf(invoice)));
     }

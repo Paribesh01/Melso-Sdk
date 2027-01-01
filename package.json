@@ -15,6 +15,7 @@
   "scripts": {
     "typecheck": "tsc",
     "test": "vitest run --no-file-parallelism",
+    "chaos": "vitest run test/chaos.test.ts --disable-console-intercept",
     "build": "tsup src/index.ts --format esm --dts --clean --target node20"
   },
   "devDependencies": {
