@@ -39,5 +39,13 @@
     "spain",
     "idempotency"
   ],
-  "author": "Paribesh Nepal"
+  "author": "Paribesh Nepal",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Paribesh01/melso-sdk.git"
+  },
+  "homepage": "https://github.com/Paribesh01/melso-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/Paribesh01/melso-sdk/issues"
+  }
 }
